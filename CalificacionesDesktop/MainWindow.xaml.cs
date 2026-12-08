@@ -199,11 +199,17 @@ public partial class MainWindow : Window
         if (!header.Contains("APELLIDOS") || !header.Contains("NOMBRES"))
             throw new InvalidOperationException("No se encontró APELLIDOS/NOMBRES en C6 de INGRESO-NOTAS.");
         var students = new List<StudentRow>();
+        int idColumn = -1;
+        for (int c = 1; c <= Math.Min(ws.LastColumnUsed()?.ColumnNumber() ?? 3, 10); c++)
+        {
+            string idHeader = NormalizeIdentity(ws.Cell(headerRow, c).GetString());
+            if (idHeader.Contains("CEDULA") || idHeader.Contains("IDENTIFICACION")) { idColumn = c; break; }
+        }
         int lastRow = ws.LastRowUsed()?.RowNumber() ?? headerRow;
         for (int r = headerRow + 1; r <= lastRow; r++)
         {
             string name = ws.Cell(r, nameColumn).GetString().Trim();
-            if (LooksLikeStudentName(name)) students.Add(new StudentRow(r, name));
+            if (LooksLikeStudentName(name)) students.Add(new StudentRow(r, name, idColumn > 0 ? ws.Cell(r, idColumn).GetString().Trim() : ""));
         }
         if (students.Count == 0) throw new InvalidOperationException("No se encontraron estudiantes en INGRESO-NOTAS.");
         return new MasterInfo(ws, headerRow, nameColumn, students);
@@ -298,6 +304,44 @@ public partial class MainWindow : Window
     private GeneralDetectedSource AnalyzeGeneralSource(SourceItem source, int trimester)
     {
         using var workbook = OpenSource(source.Path);
+        if (workbook.NumberOfSheets == 1)
+            return AnalyzeSingleSheetGeneralSource(source, workbook.GetSheetAt(0), trimester);
+
+        // Some teacher workbooks contain both traditional trimester sheets and
+        // a consolidated sheet whose TOTAL TRIMESTRE column is outside AK.
+        // Select that sheet by its headers and academic trimester, not its name.
+        var consolidatedSheets = new List<ISheet>();
+        foreach (ISheet candidate in workbook)
+        {
+            bool hasConsolidatedTotal = false, hasStudentNameHeader = false;
+            int candidateTrimester = 0;
+            for (int r = 0; r <= Math.Min(candidate.LastRowNum, 20); r++)
+            {
+                var row = candidate.GetRow(r);
+                if (row == null) continue;
+                for (int c = 0; c < Math.Max(0, (int)row.LastCellNum); c++)
+                {
+                    ICell? cell = row.GetCell(c);
+                    string literal = cell?.CellType == CellType.Formula ? "" : NormalizeIdentity(GetCellText(cell));
+                    if (literal.Contains("SEGUNDOTRIMESTRE") || literal.Contains("2DOTRIMESTRE")) candidateTrimester = 2;
+                    else if (literal.Contains("PRIMERTRIMESTRE") || literal.Contains("1ERTRIMESTRE")) candidateTrimester = 1;
+                    else if (literal.Contains("TERCERTRIMESTRE") || literal.Contains("3ERTRIMESTRE")) candidateTrimester = 3;
+
+                    string header = NormalizeIdentity(GetCellText(cell));
+                    if (c != 36 && header.Contains("TOTALTRIMESTRE") && !header.Contains("EQUIVALENCIA"))
+                        hasConsolidatedTotal = true;
+                    if (header.Contains("APELLIDOS") && header.Contains("NOMBRES"))
+                        hasStudentNameHeader = true;
+                }
+            }
+            if (hasConsolidatedTotal && hasStudentNameHeader && candidateTrimester == trimester)
+                consolidatedSheets.Add(candidate);
+        }
+        if (consolidatedSheets.Count > 1)
+            throw new InvalidOperationException($"Se encontraron varias hojas consolidadas del {trimester}° trimestre; selecciona un archivo con una sola hoja consolidada para evitar elegir una materia incorrecta.");
+        if (consolidatedSheets.Count == 1)
+            return AnalyzeSingleSheetGeneralSource(source, consolidatedSheets[0], trimester);
+
         string expectedSheet = trimester switch { 1 => "1ERTRIMESTRE", 2 => "2DOTRIMESTRE", _ => "3ERTRIMESTRE" };
         ISheet? sheet = null;
         for (int i = 0; i < workbook.NumberOfSheets; i++)
@@ -343,9 +387,8 @@ public partial class MainWindow : Window
         if (subjectStartColumn < 0) throw new InvalidOperationException("No se pudo identificar la asignatura en el archivo maestro. Verifica el nombre del archivo.");
         int targetColumn = subjectStartColumn + trimester - 1;
         int dataStart = nameHeaderRow + 1;
-        var masterGroups = _generalMasterInfo.StudentRows.GroupBy(x => FirstSurnameKey(x.Name), StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
         var matchedRows = new HashSet<int>();
+        var matchedMatrixRows = new HashSet<int>();
         var resultRows = new List<MatchRow>();
         var evaluator = workbook.GetCreationHelper().CreateFormulaEvaluator();
         var formatter = new DataFormatter(CultureInfo.InvariantCulture);
@@ -353,29 +396,26 @@ public partial class MainWindow : Window
 
         for (int r = dataStart; r <= sheet.LastRowNum; r++)
         {
+            if (!matchedMatrixRows.Add(r)) continue;
             var row = sheet.GetRow(r);
             if (row == null) continue;
-            string sourceName = ReadCell(row.GetCell(2), formatter, evaluator);
-            if (string.IsNullOrWhiteSpace(sourceName) || !LooksLikeStudentName(sourceName)) continue;
+            string sourceName = ReadCachedOrFormattedCell(row.GetCell(2), formatter, evaluator);
+            string studentId = ReadCachedOrFormattedCell(row.GetCell(1), formatter, evaluator).Trim();
+            if (!IsGeneralStudentIdentity(sourceName, studentId)) continue;
             studentsFound++;
             var gradeCell = row.GetCell(36);
-            string gradeText = ReadCell(gradeCell, formatter, evaluator);
+            string gradeText = ReadCachedOrFormattedCell(gradeCell, formatter, evaluator);
             bool gradeOk = TryReadGeneralGrade(gradeCell, formatter, evaluator, out double grade);
             if (!gradeOk)
             {
                 resultRows.Add(new MatchRow { SourceFile = source.FileName, Matter = subjectName, SourceName = sourceName, Grade = string.IsNullOrWhiteSpace(gradeText) ? "—" : gradeText, Status = string.IsNullOrWhiteSpace(gradeText) ? "SIN NOTA · NO SE TRANSFIERE" : "NOTA CON ERROR / NO NUMÉRICA · NO SE TRANSFIERE" });
                 continue;
             }
-            if (!masterGroups.TryGetValue(FirstSurnameKey(sourceName), out var candidates))
-            {
-                resultRows.Add(new MatchRow { SourceFile = source.FileName, Matter = subjectName, SourceName = sourceName, Grade = grade.ToString("0.##", CultureInfo.InvariantCulture), Status = "ADICIONAL / NO ENCONTRADO EN MAESTRO" });
-                continue;
-            }
-            var available = candidates.Where(x => !matchedRows.Contains(x.Row)).ToList();
-            var chosen = ResolveStudent(sourceName, available, out string matchStatus);
+            var available = _generalMasterInfo.StudentRows.Where(x => !matchedRows.Contains(x.Row)).ToList();
+            var chosen = ResolveGeneralStudent(sourceName, studentId, available, out string matchStatus);
             if (chosen == null)
             {
-                resultRows.Add(new MatchRow { SourceFile = source.FileName, Matter = subjectName, SourceName = sourceName, Grade = grade.ToString("0.##", CultureInfo.InvariantCulture), Student = string.Join(" / ", available.Select(x => x.Name)), Status = available.Count == 0 ? "DUPLICADO EN ARCHIVO" : "COINCIDENCIA AMBIGUA · REVISAR" });
+                resultRows.Add(new MatchRow { SourceFile = source.FileName, Matter = subjectName, SourceName = sourceName, Grade = gradeText, Student = string.Join(" / ", available.Select(x => x.Name)), Status = matchStatus });
                 continue;
             }
             matchedRows.Add(chosen.Row);
@@ -383,7 +423,7 @@ public partial class MainWindow : Window
             string existingValue = _generalPendingGrades.TryGetValue((chosen.Row, targetColumn), out double pendingGrade)
                 ? pendingGrade.ToString("0.##", CultureInfo.InvariantCulture)
                 : target.Value.ToString();
-            resultRows.Add(new MatchRow { SourceFile = source.FileName, Matter = subjectName, Student = chosen.Name, SourceName = sourceName, Grade = grade.ToString("0.##", CultureInfo.InvariantCulture), Existing = existingValue, MasterRow = chosen.Row, TargetColumn = targetColumn, Status = matchStatus });
+            resultRows.Add(new MatchRow { SourceFile = source.FileName, Matter = subjectName, Student = chosen.Name, SourceName = sourceName, Grade = gradeText, Existing = existingValue, MasterRow = chosen.Row, TargetColumn = targetColumn, Status = matchStatus });
             valid++;
         }
         if (studentsFound == 0) throw new InvalidOperationException("La hoja del trimestre no contiene estudiantes.");
@@ -393,13 +433,196 @@ public partial class MainWindow : Window
         return new GeneralDetectedSource(sheet.SheetName, subjectName, resultRows, valid);
     }
 
+    private GeneralDetectedSource AnalyzeSingleSheetGeneralSource(SourceItem source, ISheet sheet, int selectedTrimester)
+    {
+        // Consolidated teacher exports have their own layout. Resolve columns from
+        // labels so formative/summative scores can never be mistaken for the total.
+        var formatter = new DataFormatter(CultureInfo.InvariantCulture);
+        var evaluator = sheet.Workbook.GetCreationHelper().CreateFormulaEvaluator();
+        int trimester = 0, nameColumn = -1, idColumn = -1, gradeColumn = -1;
+        int trimesterHeaderRow = -1, trimesterHeaderColumn = -1;
+        var gradeColumns = new HashSet<int>();
+        int headerRow = -1;
+        int lastRow = sheet.LastRowNum;
+        for (int r = 0; r <= Math.Min(lastRow, 20); r++)
+        {
+            var row = sheet.GetRow(r);
+            if (row == null) continue;
+            int lastCol = Math.Max(0, (int)row.LastCellNum);
+            for (int c = 0; c < lastCol; c++)
+            {
+                ICell? currentCell = row.GetCell(c);
+                // The trimester comes only from a literal header in the consolidated
+                // sheet. Formula text/cached results may reference another term.
+                string literalHeader = currentCell?.CellType == CellType.Formula
+                    ? ""
+                    : NormalizeIdentity(GetCellText(currentCell));
+                int detectedTrimester = literalHeader.Contains("SEGUNDOTRIMESTRE") || literalHeader.Contains("2DOTRIMESTRE") ? 2
+                    : literalHeader.Contains("PRIMERTRIMESTRE") || literalHeader.Contains("1ERTRIMESTRE") ? 1
+                    : literalHeader.Contains("TERCERTRIMESTRE") || literalHeader.Contains("3ERTRIMESTRE") ? 3 : 0;
+                if (detectedTrimester > 0)
+                {
+                    trimester = detectedTrimester;
+                    trimesterHeaderRow = r;
+                    trimesterHeaderColumn = c;
+                }
+                string label = NormalizeIdentity(ReadCachedOrFormattedCell(currentCell, formatter, evaluator));
+                if (label.Contains("TOTALTRIMESTRE") && !label.Contains("EQUIVALENCIA"))
+                { gradeColumns.Add(c); headerRow = Math.Max(headerRow, r); }
+                if (label.Contains("APELLIDOS") && label.Contains("NOMBRES")) nameColumn = c;
+                if (label.Contains("CEDULA") || label.Contains("IDENTIFICACION")) idColumn = c;
+            }
+        }
+        if (trimester == 0)
+            throw new InvalidOperationException("No se pudo detectar el trimestre: falta un encabezado como SEGUNDO TRIMESTRE.");
+        if (trimester != selectedTrimester)
+            throw new InvalidOperationException($"El archivo corresponde al {trimester}° trimestre, pero está seleccionado el {selectedTrimester}°.");
+        if (gradeColumns.Count != 1)
+            throw new InvalidOperationException(gradeColumns.Count == 0
+                ? "No se encontró la columna TOTAL TRIMESTRE (100%); no se usarán las columnas formativa o sumativa."
+                : "Se encontraron varios encabezados TOTAL TRIMESTRE; no se puede elegir una columna sin ambigüedad.");
+        gradeColumn = gradeColumns.Single();
+        if (nameColumn < 0 || headerRow < 0)
+            throw new InvalidOperationException("No se encontraron los encabezados APELLIDOS/NOMBRES y TOTAL TRIMESTRE (100%).");
+        if (idColumn < 0)
+        {
+            // In the sample layout the ID precedes the name column.
+            idColumn = nameColumn > 0 ? nameColumn - 1 : -1;
+        }
+        string subjectName = "";
+        // In consolidated layouts, the subject belongs directly below the
+        // academic trimester heading (A7 below A6 in the reference workbook).
+        int subjectRow = trimesterHeaderRow + 1;
+        var subjectCandidateRow = sheet.GetRow(subjectRow);
+        if (subjectCandidateRow != null)
+        {
+            subjectName = ReadCachedOrFormattedCell(subjectCandidateRow.GetCell(trimesterHeaderColumn), formatter, evaluator).Trim();
+            string subjectLabel = NormalizeIdentity(subjectName);
+            if (subjectLabel.Contains("TRIMESTRE") || subjectLabel.Contains("INSTITUCION") || subjectLabel.Contains("DOCENTE") ||
+                subjectLabel.Contains("GRADO") || subjectLabel.Contains("ESTUDIANTE") || subjectLabel == "N" ||
+                subjectLabel.Contains("CEDULA") || subjectLabel.Contains("APELLIDOS") || subjectLabel.Contains("TOTALTRIMESTRE") ||
+                subjectLabel.Contains("EVALUACION") || subjectLabel == "ASIGNATURA" || subjectLabel == "MATERIA")
+                subjectName = "";
+        }
+        if (string.IsNullOrWhiteSpace(subjectName))
+            throw new InvalidOperationException("No se pudo leer la asignatura en la fila siguiente al encabezado del trimestre. Si la celda contiene una fórmula externa, verifique que el archivo conserve su valor calculado.");
+
+        var master = _generalMasterInfo!;
+        int subjectStartColumn = -1;
+        static string SubjectKey(string value)
+        {
+            string normalized = NormalizeIdentity(value);
+            return normalized is "MATEMATICA" or "MATEMATICAS" ? "MATEMATICA" : normalized;
+        }
+        string normalizedSubject = SubjectKey(subjectName);
+        int masterLastColumn = master.Worksheet.LastColumnUsed()?.ColumnNumber() ?? 1;
+        for (int c = 4; c <= masterLastColumn; c += 8)
+        {
+            string candidate = SubjectKey(master.Worksheet.Cell(6, c).GetString());
+            if (candidate == normalizedSubject) { subjectStartColumn = c; break; }
+        }
+        if (subjectStartColumn < 0)
+        {
+            var availableSubjects = new List<string>();
+            for (int c = 4; c <= masterLastColumn; c += 8)
+            {
+                string available = master.Worksheet.Cell(6, c).GetString().Trim();
+                if (!string.IsNullOrWhiteSpace(available)) availableSubjects.Add(available);
+            }
+            throw new InvalidOperationException($"La asignatura detectada ('{subjectName}') no coincide exactamente con una del maestro. Disponibles: {string.Join(", ", availableSubjects)}.");
+        }
+
+        int targetColumn = subjectStartColumn + trimester - 1;
+        var matchedRows = new HashSet<int>();
+        var matchedMatrixRows = new HashSet<int>();
+        var rows = new List<MatchRow>();
+        int valid = 0, studentsFound = 0;
+        for (int r = headerRow + 1; r <= lastRow; r++)
+        {
+            if (!matchedMatrixRows.Add(r)) continue;
+            var row = sheet.GetRow(r);
+            if (row == null) continue;
+            string name = ReadCachedOrFormattedCell(row.GetCell(nameColumn), formatter, evaluator).Trim();
+            string studentId = idColumn >= 0 ? ReadCachedOrFormattedCell(row.GetCell(idColumn), formatter, evaluator).Trim() : "";
+            if (!IsGeneralStudentIdentity(name, studentId)) continue;
+            studentsFound++;
+            ICell? gradeCell = row.GetCell(gradeColumn);
+            string gradeText = ReadCachedOrFormattedCell(gradeCell, formatter, evaluator);
+            if (!TryReadGeneralGrade(gradeCell, formatter, evaluator, out double grade))
+            {
+                rows.Add(new MatchRow { SourceFile = source.FileName, Matter = subjectName, SourceName = name, Grade = string.IsNullOrWhiteSpace(gradeText) ? "—" : gradeText, Status = $"SIN NOTA VÁLIDA EN TOTAL TRIMESTRE{(string.IsNullOrWhiteSpace(studentId) ? "" : $" · C.I. {studentId}")}" });
+                continue;
+            }
+            var available = master.StudentRows.Where(x => !matchedRows.Contains(x.Row)).ToList();
+            StudentRow? chosen = ResolveGeneralStudent(name, studentId, available, out string matchStatus);
+            if (chosen == null)
+            {
+                rows.Add(new MatchRow { SourceFile = source.FileName, Matter = subjectName, SourceName = name, Grade = gradeText, Student = string.Join(" / ", available.Select(x => x.Name)), Status = matchStatus });
+                continue;
+            }
+            matchedRows.Add(chosen.Row);
+            string existing = _generalPendingGrades.TryGetValue((chosen.Row, targetColumn), out double pending) ? pending.ToString("0.##", CultureInfo.InvariantCulture) : master.Worksheet.Cell(chosen.Row, targetColumn).Value.ToString();
+            rows.Add(new MatchRow { SourceFile = source.FileName, Matter = subjectName, Student = chosen.Name, SourceName = name, Grade = gradeText, Existing = existing, MasterRow = chosen.Row, TargetColumn = targetColumn, Status = matchStatus });
+            valid++;
+        }
+        if (studentsFound == 0) throw new InvalidOperationException("No se encontraron estudiantes bajo los encabezados del consolidado.");
+        if (valid == 0) throw new InvalidOperationException("No hay calificaciones válidas en la columna TOTAL TRIMESTRE (100%).");
+        foreach (var student in master.StudentRows.Where(x => !matchedRows.Contains(x.Row)))
+            rows.Add(new MatchRow { SourceFile = source.FileName, Matter = subjectName, Student = student.Name, Status = "FALTANTE EN ARCHIVO DEL DOCENTE", MasterRow = student.Row, TargetColumn = targetColumn });
+        return new GeneralDetectedSource(sheet.SheetName, subjectName, rows, valid);
+    }
+
+    private static string ReadCachedOrFormattedCell(ICell? cell, DataFormatter formatter, IFormulaEvaluator evaluator)
+    {
+        if (cell == null) return "";
+        if (cell.CellType == CellType.Formula)
+        {
+            try
+            {
+                if (cell.CachedFormulaResultType == CellType.Numeric)
+                    return formatter.FormatRawCellContents(cell.NumericCellValue,
+                        cell.CellStyle.DataFormat, cell.CellStyle.GetDataFormatString()).Trim();
+                if (cell.CachedFormulaResultType == CellType.String)
+                    return cell.StringCellValue?.Trim() ?? "";
+                if (cell.CachedFormulaResultType == CellType.Boolean)
+                    return cell.BooleanCellValue ? "TRUE" : "FALSE";
+            }
+            catch { }
+            // Never return formula text or trigger recalculation for an external link.
+            return "";
+        }
+        return ReadCell(cell, formatter, evaluator);
+    }
+
+    private static string NormalizeValidStudentId(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "";
+        if (value.Any(c => !char.IsDigit(c) && !char.IsWhiteSpace(c) && c != '-' && c != '.')) return "";
+        string digits = new(value.Where(char.IsDigit).ToArray());
+        if (digits.Length != 10 || digits.All(c => c == digits[0])) return "";
+        if (!int.TryParse(digits[..2], out _) || digits[2] > '5') return "";
+        int sum = 0;
+        for (int i = 0; i < 9; i++)
+        {
+            int digit = digits[i] - '0';
+            if (i % 2 == 0)
+            {
+                digit *= 2;
+                if (digit > 9) digit -= 9;
+            }
+            sum += digit;
+        }
+        int checkDigit = (10 - sum % 10) % 10;
+        return checkDigit == digits[9] - '0' ? digits : "";
+    }
+
     private static bool TryReadGeneralGrade(ICell? cell, DataFormatter formatter, IFormulaEvaluator evaluator, out double grade)
     {
         grade = 0;
         if (cell == null || cell.CellType == CellType.Blank) return false;
         try
         {
-            string value = formatter.FormatCellValue(cell, evaluator).Trim();
+            string value = ReadCachedOrFormattedCell(cell, formatter, evaluator);
             if (string.IsNullOrWhiteSpace(value) || value.StartsWith("#", StringComparison.Ordinal)) return false;
             if (!double.TryParse(value.Replace(',', '.'), NumberStyles.Any, CultureInfo.InvariantCulture, out grade)) return false;
             return grade >= 0 && grade <= 10;
@@ -432,7 +655,7 @@ public partial class MainWindow : Window
             if (!item.Status.StartsWith("COINCIDENCIA", StringComparison.Ordinal) || !TryParseGrade(item.Grade, out double grade) || grade < 0 || grade > 10) { skipped++; continue; }
             var cell = _generalMasterInfo.Worksheet.Cell(item.MasterRow, item.TargetColumn);
             string old = cell.Value.ToString();
-            if (!string.IsNullOrWhiteSpace(old))
+            if (RequiresGeneralGradeReplacementConfirmation(old))
             {
                 var answer = MessageBox.Show($"Asignatura: {item.Matter}\nTrimestre: {SelectedGeneralTrimester}\nEstudiante: {item.Student}\nNota actual: {old}\nNueva nota: {grade}\n\n¿Deseas reemplazarla?", "Nota existente", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
                 if (answer == MessageBoxResult.Cancel) break;
@@ -455,6 +678,25 @@ public partial class MainWindow : Window
             GeneralStatusText.Text = "No se aplicaron notas.";
             MessageBox.Show("No se aplicó ninguna nota. Verifica que existan coincidencias y calificaciones válidas.", "Sin cambios", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
+    }
+
+    private static bool RequiresGeneralGradeReplacementConfirmation(string existingValue) =>
+        !string.IsNullOrWhiteSpace(existingValue) &&
+        !(TryParseGrade(existingValue, out double existingGrade) && existingGrade == 0);
+
+    private static bool IsGeneralStudentIdentity(string name, string studentId)
+    {
+        string normalized = NormalizeIdentity(name);
+        if (normalized.Contains("PROMEDIO") || normalized.Contains("ESTADISTICA") ||
+            normalized.Contains("NUMERODEESTUDIANTES") || normalized.Contains("ESTUDIANTES") ||
+            normalized.Contains("RENDIMIENTOGENERAL") || normalized.Contains("RESUMEN") ||
+            normalized.Contains("SUBTOTAL") ||
+            (normalized.Contains("APELLIDOS") && normalized.Contains("NOMBRES")))
+            return false;
+
+        if (NormalizeValidStudentId(studentId).Length > 0) return true;
+        string[] nameParts = name.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        return LooksLikeStudentName(name) && nameParts.Length >= 2;
     }
 
     private void SaveGeneral_Click(object sender, RoutedEventArgs e)
@@ -804,6 +1046,180 @@ public partial class MainWindow : Window
         if (a.Length == 0 || b.Length == 0) return 0;
         int distance = EditDistance(a, b);
         return 1.0 - (double)distance / Math.Max(a.Length, b.Length);
+    }
+
+    private static StudentRow? ResolveGeneralStudent(string sourceName, string sourceId, List<StudentRow> candidates, out string status)
+    {
+        status = candidates.Count == 0 ? "NO ENCONTRADO EN MAESTRO" : "COINCIDENCIA AMBIGUA · REVISAR";
+        if (candidates.Count == 0) return null;
+
+        string normalizedId = NormalizeValidStudentId(sourceId);
+        var candidatesWithIds = candidates
+            .Select(x => new { Student = x, Id = NormalizeValidStudentId(x.Id) })
+            .Where(x => x.Id.Length > 0).ToList();
+        if (normalizedId.Length > 0)
+        {
+            var idMatches = candidatesWithIds.Where(x => x.Id == normalizedId).ToList();
+            if (idMatches.Count == 1)
+            {
+                status = "COINCIDENCIA EXACTA POR CÉDULA";
+                return idMatches[0].Student;
+            }
+            if (idMatches.Count > 1)
+            {
+                status = "CÉDULA DUPLICADA · REVISAR";
+                return null;
+            }
+        }
+
+        // A valid ID that conflicts with a candidate blocks name-based assignment.
+        var eligible = normalizedId.Length == 0
+            ? candidates
+            : candidates.Where(x =>
+            {
+                string candidateId = NormalizeValidStudentId(x.Id);
+                return candidateId.Length == 0 || candidateId == normalizedId;
+            }).ToList();
+        if (eligible.Count == 0)
+        {
+            status = "CÉDULA NO COINCIDE · REVISAR";
+            return null;
+        }
+
+        string normalizedName = NormalizeIdentity(sourceName);
+        var exactNames = eligible.Where(x => NormalizeIdentity(x.Name) == normalizedName).ToList();
+        if (exactNames.Count == 1)
+        {
+            status = "COINCIDENCIA EXACTA NORMALIZADA POR NOMBRE";
+            return exactNames[0];
+        }
+        if (exactNames.Count > 1)
+        {
+            status = "COINCIDENCIA AMBIGUA · NOMBRE DUPLICADO";
+            return null;
+        }
+
+        string sourceKey = OrderInsensitiveNameKey(sourceName);
+        var reorderedExact = eligible.Where(x => OrderInsensitiveNameKey(x.Name) == sourceKey).ToList();
+        if (reorderedExact.Count == 1)
+        {
+            status = "COINCIDENCIA EXACTA · PALABRAS REORDENADAS";
+            return reorderedExact[0];
+        }
+        if (reorderedExact.Count > 1)
+        {
+            status = "COINCIDENCIA AMBIGUA · PALABRAS REORDENADAS";
+            return null;
+        }
+
+        var ranked = eligible
+            .Select(x => new { Student = x, Score = GeneralNameSimilarity(sourceName, x.Name) })
+            .OrderByDescending(x => x.Score)
+            .ToList();
+        if (ranked.Count > 0 && ranked[0].Score >= 0.90 &&
+            (ranked.Count == 1 || ranked[0].Score - ranked[1].Score >= 0.12))
+        {
+            status = "COINCIDENCIA PROBABLE · NOMBRE SIMILAR";
+            return ranked[0].Student;
+        }
+        status = normalizedId.Length > 0 && candidatesWithIds.Count > 0
+            ? "CÉDULA NO COINCIDE · REVISAR"
+            : "COINCIDENCIA AMBIGUA · REVISAR";
+        return null;
+    }
+
+    private static string OrderInsensitiveNameKey(string name) =>
+        string.Join(" ", name.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .Select(NormalizeIdentity)
+            .Where(x => x.Length > 0)
+            .OrderBy(x => x, StringComparer.Ordinal));
+
+    private static double GeneralNameSimilarity(string firstName, string secondName)
+    {
+        static string[] Tokens(string value) => value
+            .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .Select(token => new string(NormalizeIdentity(token).Where(char.IsLetterOrDigit).ToArray()))
+            .Where(token => token.Length > 0)
+            .ToArray();
+
+        string[] first = Tokens(firstName);
+        string[] second = Tokens(secondName);
+        int size = Math.Max(first.Length, second.Length);
+        if (size == 0) return 0;
+
+        // Maximum weight one-to-one assignment of words. Padding with zero-weight
+        // dummy tokens penalizes unmatched words without relying on word order.
+        var costs = new double[size + 1, size + 1];
+        var similarities = new double[size, size];
+        for (int i = 0; i < size; i++)
+        for (int j = 0; j < size; j++)
+        {
+            double similarity = i < first.Length && j < second.Length
+                ? NameSimilarity(first[i], second[j])
+                : 0;
+            similarities[i, j] = similarity;
+            costs[i + 1, j + 1] = 1 - similarity;
+        }
+
+        var rowPotential = new double[size + 1];
+        var columnPotential = new double[size + 1];
+        var assignedRow = new int[size + 1];
+        var previousColumn = new int[size + 1];
+        for (int row = 1; row <= size; row++)
+        {
+            assignedRow[0] = row;
+            int currentColumn = 0;
+            var minimum = Enumerable.Repeat(double.PositiveInfinity, size + 1).ToArray();
+            var used = new bool[size + 1];
+            do
+            {
+                used[currentColumn] = true;
+                int currentRow = assignedRow[currentColumn];
+                double delta = double.PositiveInfinity;
+                int nextColumn = 0;
+                for (int column = 1; column <= size; column++)
+                {
+                    if (used[column]) continue;
+                    double reducedCost = costs[currentRow, column] - rowPotential[currentRow] - columnPotential[column];
+                    if (reducedCost < minimum[column])
+                    {
+                        minimum[column] = reducedCost;
+                        previousColumn[column] = currentColumn;
+                    }
+                    if (minimum[column] < delta)
+                    {
+                        delta = minimum[column];
+                        nextColumn = column;
+                    }
+                }
+                for (int column = 0; column <= size; column++)
+                {
+                    if (used[column])
+                    {
+                        rowPotential[assignedRow[column]] += delta;
+                        columnPotential[column] -= delta;
+                    }
+                    else minimum[column] -= delta;
+                }
+                currentColumn = nextColumn;
+            } while (assignedRow[currentColumn] != 0);
+
+            do
+            {
+                int priorColumn = previousColumn[currentColumn];
+                assignedRow[currentColumn] = assignedRow[priorColumn];
+                currentColumn = priorColumn;
+            } while (currentColumn != 0);
+        }
+
+        double total = 0;
+        for (int column = 1; column <= size; column++)
+        {
+            int row = assignedRow[column];
+            if (row > 0 && row <= first.Length && column <= second.Length)
+                total += similarities[row - 1, column - 1];
+        }
+        return total / size;
     }
 
     private SourceDetection DetectSourceSheet(IWorkbook workbook, HashSet<string> masterKeys)
@@ -1416,7 +1832,7 @@ public partial class MainWindow : Window
     }
 
     private sealed record MasterInfo(IXLWorksheet Worksheet, int HeaderRow, int NameColumn, List<StudentRow> StudentRows);
-    private sealed record StudentRow(int Row, string Name);
+    private sealed record StudentRow(int Row, string Name, string Id = "");
     private sealed record SourceDetection(ISheet Sheet, int NameColumn, int GradeColumn, int StartRow, int MatchCount);
     private sealed record MatterDestination(string Name, int TargetColumn);
     private sealed record DetectedSource(string Path, string SheetName, string MatterName, int TargetColumn,
